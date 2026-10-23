@@ -1,0 +1,969 @@
+use anyhow::{anyhow, Result};
+use log::{error, info, warn};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use tokio::time::interval;
+
+// TUI imports
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind},
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    ExecutableCommand,
+};
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph},
+    Frame, Terminal,
+};
+
+/// Configuration loaded from TOML file
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Config {
+    saas_url: String,
+    binary_path: String,
+    poll_interval_secs: u64,
+    #[serde(default = "default_backup_count")]
+    backup_count: usize,
+    #[serde(default = "default_trivy_enabled")]
+    enable_trivy: bool,
+    #[serde(default)]
+    service_name: Option<String>,
+    /// API key for authenticating to the SaaS endpoint
+    #[serde(default)]
+    api_key: Option<String>,
+    /// URL to POST status reports after update/rollback (optional)
+    #[serde(default)]
+    status_url: Option<String>,
+    /// Local health-check URL to validate the service after restart (optional)
+    #[serde(default)]
+    health_check_url: Option<String>,
+    /// How many seconds to wait for the health check after restart (default: 30)
+    #[serde(default = "default_health_timeout")]
+    health_check_timeout_secs: u64,
+}
+
+fn default_backup_count() -> usize {
+    5
+}
+
+fn default_trivy_enabled() -> bool {
+    true
+}
+
+fn default_health_timeout() -> u64 {
+    30
+}
+
+/// Response from SaaS endpoint
+#[derive(Debug, Deserialize)]
+struct UpdateInfo {
+    available: bool,
+    download_url: String,
+    version: String,
+    sha256: String,
+}
+
+/// Status report sent back to SaaS after update/rollback
+#[derive(Debug, Serialize)]
+struct StatusReport {
+    hostname: String,
+    action: String,
+    version: String,
+    status: String,
+    message: String,
+    timestamp: String,
+}
+
+/// Manages patch agent lifecycle
+struct PatchAgent {
+    config: Config,
+    client: Client,
+}
+
+impl PatchAgent {
+    /// Create new patch agent instance
+    fn new(config: Config) -> Self {
+    let client = Client::builder()
+    .danger_accept_invalid_certs(true) // Accept self-signed certs for local dev
+    .timeout(Duration::from_secs(300))
+    .build()
+    .expect("Failed to create HTTP client");
+        PatchAgent { config, client }
+    }
+
+    /// Load configuration from /etc/patch-agent/config.toml
+    fn load_config() -> Result<Config> {
+        let config_path = PathBuf::from("/etc/patch-agent/config.toml");
+
+        if !config_path.exists() {
+            return Err(anyhow!(
+                "Config file not found at {:?}. Check deployment instructions.",
+                config_path
+            ));
+        }
+
+        let content = fs::read_to_string(&config_path)?;
+        let config: Config = toml::from_str(&content)?;
+
+        info!(
+            "Loaded config - SaaS URL: {}, Binary: {}, Poll interval: {}s",
+            config.saas_url, config.binary_path, config.poll_interval_secs
+        );
+
+        Ok(config)
+    }
+
+    /// Build a request with optional Authorization header
+    fn authenticated_get(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self.client.get(url);
+        if let Some(ref key) = self.config.api_key {
+            req = req.header("Authorization", format!("Bearer {}", key));
+        }
+        req
+    }
+
+    /// Build a POST request with optional Authorization header
+    fn authenticated_post(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self.client.post(url);
+        if let Some(ref key) = self.config.api_key {
+            req = req.header("Authorization", format!("Bearer {}", key));
+        }
+        req
+    }
+
+    /// Poll SaaS endpoint for update availability
+    async fn check_for_updates(&self) -> Result<UpdateInfo> {
+        info!("Polling SaaS endpoint: {}", self.config.saas_url);
+
+        let response = self
+            .authenticated_get(&self.config.saas_url)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Failed to call SaaS endpoint: {}", e))?;
+
+        let update_info: UpdateInfo = response
+            .json()
+            .await
+            .map_err(|e| anyhow!("Failed to parse SaaS response: {}", e))?;
+
+        if update_info.available {
+            info!(
+                "Update available - Version: {}, SHA256: {}",
+                update_info.version, update_info.sha256
+            );
+        } else {
+            info!("No updates available");
+        }
+
+        Ok(update_info)
+    }
+
+    /// Download binary from provided URL
+    async fn download_binary(&self, url: &str) -> Result<Vec<u8>> {
+        info!("Downloading binary from: {}", url);
+
+        let response = self
+            .authenticated_get(url)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Download failed: {}", e))?;
+
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("Failed to read response body: {}", e))?;
+
+        info!("Downloaded {} bytes", bytes.len());
+        Ok(bytes.to_vec())
+    }
+
+    /// Verify SHA256 hash of binary
+    fn verify_hash(data: &[u8], expected_hash: &str) -> Result<()> {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let hash = hex::encode(hasher.finalize());
+
+        if hash.eq_ignore_ascii_case(expected_hash) {
+            info!("SHA256 verification successful");
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "SHA256 mismatch! Expected: {}, Got: {}",
+                expected_hash,
+                hash
+            ))
+        }
+    }
+
+    /// Run Trivy vulnerability scan on binary
+    fn run_trivy_scan(&self, binary_path: &Path) -> Result<()> {
+        if !self.config.enable_trivy {
+            info!("Trivy scanning disabled");
+            return Ok(());
+        }
+
+        info!("Running Trivy vulnerability scan on: {:?}", binary_path);
+
+        let output = Command::new("trivy")
+            .args(&["filesystem", "--severity", "CRITICAL,HIGH", "--no-progress"])
+            .arg(binary_path)
+            .output()
+            .map_err(|e| anyhow!("Failed to run Trivy: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!("Trivy scan completed with warnings:\n{}", stderr);
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.contains("High") || stdout.contains("Critical") {
+            return Err(anyhow!(
+                "Trivy found vulnerabilities:\n{}",
+                stdout
+            ));
+        }
+
+        info!("Trivy scan passed");
+        Ok(())
+    }
+
+    /// Rotate backups (.bak.1 through .bak.N)
+    fn rotate_backups(&self, target_path: &Path) -> Result<()> {
+        if !target_path.exists() {
+            info!("Target binary does not exist yet, skipping backup rotation");
+            return Ok(());
+        }
+
+        let parent = target_path
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid binary path"))?;
+
+        // Remove oldest backup if it exists
+        let oldest = parent.join(format!("{}.bak.{}", target_path.file_name().unwrap().to_string_lossy(), self.config.backup_count));
+        if oldest.exists() {
+            fs::remove_file(&oldest)?;
+            info!("Removed oldest backup: {:?}", oldest);
+        }
+
+        // Rotate existing backups
+        for i in (1..self.config.backup_count).rev() {
+            let old_backup = parent.join(format!("{}.bak.{}", target_path.file_name().unwrap().to_string_lossy(), i));
+            let new_backup = parent.join(format!("{}.bak.{}", target_path.file_name().unwrap().to_string_lossy(), i + 1));
+
+            if old_backup.exists() {
+                fs::rename(&old_backup, &new_backup)?;
+            }
+        }
+
+        // Create new backup
+        let backup_path = parent.join(format!("{}.bak.1", target_path.file_name().unwrap().to_string_lossy()));
+        fs::copy(target_path, &backup_path)?;
+        make_executable(&backup_path)?;
+        info!("Created backup: {:?}", backup_path);
+
+        Ok(())
+    }
+
+    /// Deploy new binary and test it
+    fn deploy_and_test(&self, binary_data: &[u8], target_path: &Path) -> Result<()> {
+        // Write new binary to temp location first
+        let temp_path = PathBuf::from(format!("{}.new", target_path.display()));
+        fs::write(&temp_path, binary_data)?;
+        make_executable(&temp_path)?;
+
+        info!("Wrote new binary to temporary location: {:?}", temp_path);
+
+        // Test binary execution with --version or --help flags
+        let test_result = Command::new(&temp_path)
+            .args(&["--version"])
+            .output();
+
+        let is_valid = match test_result {
+            Ok(output) => {
+                output.status.success()
+                    || String::from_utf8_lossy(&output.stdout).len() > 0
+                    || String::from_utf8_lossy(&output.stderr).len() > 0
+            }
+            Err(_) => {
+                // Try with --help if --version fails
+                Command::new(&temp_path)
+                    .args(&["--help"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            }
+        };
+
+        if !is_valid {
+            warn!("Binary test failed, cleaning up");
+            fs::remove_file(&temp_path)?;
+            return Err(anyhow!("Binary test execution failed"));
+        }
+
+        info!("Binary test passed");
+
+        // Handle self-update: if binary_path points to current executable
+        let is_self_update = Self::is_self_update(target_path)?;
+
+        if is_self_update {
+            info!("Detected self-update scenario");
+            // Write to final location
+            fs::write(target_path, binary_data)?;
+            make_executable(target_path)?;
+            info!("Self-update completed. New version deployed to: {:?}", target_path);
+            // Note: systemd will restart this service
+        } else {
+            // For regular updates
+            fs::rename(&temp_path, target_path)?;
+            make_executable(target_path)?;
+            info!("Deployed new binary: {:?}", target_path);
+        }
+
+        Ok(())
+    }
+
+    /// Check if this is a self-update (binary_path == current executable)
+    fn is_self_update(binary_path: &Path) -> Result<bool> {
+        let current_exe = std::env::current_exe()?;
+        let is_self = current_exe.canonicalize()? == binary_path.canonicalize()?;
+        Ok(is_self)
+    }
+
+    /// Restart systemd service
+    fn restart_service(&self) -> Result<()> {
+        let service_name = self.config.service_name.as_deref().unwrap_or("patch-agent");
+
+        info!("Restarting systemd service: {}", service_name);
+
+        let output = Command::new("systemctl")
+            .args(&["restart", service_name])
+            .output()
+            .map_err(|e| anyhow!("Failed to restart service: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!("Failed to restart service: {}", stderr));
+        }
+
+        info!("Service restarted successfully");
+        Ok(())
+    }
+
+    /// Validate the service is healthy after restart by hitting a health-check URL
+    async fn health_check(&self) -> Result<()> {
+        let url = match &self.config.health_check_url {
+            Some(u) => u.clone(),
+            None => {
+                info!("No health_check_url configured, skipping health validation");
+                return Ok(());
+            }
+        };
+
+        info!("Running health check: {}", url);
+
+        // Wait a few seconds for the service to start up
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let timeout = Duration::from_secs(self.config.health_check_timeout_secs);
+        let start = std::time::Instant::now();
+
+        loop {
+            match self.client.get(&url).timeout(Duration::from_secs(5)).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    info!("Health check passed (status {})", resp.status());
+                    return Ok(());
+                }
+                Ok(resp) => {
+                    warn!("Health check returned status: {}", resp.status());
+                }
+                Err(e) => {
+                    warn!("Health check attempt failed: {}", e);
+                }
+            }
+
+            if start.elapsed() > timeout {
+                return Err(anyhow!(
+                    "Health check failed — service did not become healthy within {}s",
+                    self.config.health_check_timeout_secs
+                ));
+            }
+
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    /// Report status (success/failure) back to the SaaS
+    async fn report_status(&self, action: &str, version: &str, success: bool, message: &str) {
+        let url = match &self.config.status_url {
+            Some(u) => u.clone(),
+            None => {
+                info!("No status_url configured, skipping status report");
+                return;
+            }
+        };
+
+        let hostname = Command::new("hostname")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|_| "unknown".into());
+
+        let report = StatusReport {
+            hostname,
+            action: action.to_string(),
+            version: version.to_string(),
+            status: if success { "success".into() } else { "failure".into() },
+            message: message.to_string(),
+            timestamp: chrono_now(),
+        };
+
+        info!("Sending status report to: {}", url);
+
+        match self.authenticated_post(&url).json(&report).send().await {
+            Ok(resp) => info!("Status report sent (HTTP {})", resp.status()),
+            Err(e) => warn!("Failed to send status report: {}", e),
+        }
+    }
+
+    /// Rollback to previous backup on failure
+    fn rollback(&self, target_path: &Path) -> Result<()> {
+        let parent = target_path
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid binary path"))?;
+
+        let backup_path = parent.join(format!("{}.bak.1", target_path.file_name().unwrap().to_string_lossy()));
+
+        if !backup_path.exists() {
+            return Err(anyhow!("No backup available for rollback"));
+        }
+
+        error!("Rolling back to previous version: {:?}", backup_path);
+
+        fs::copy(&backup_path, target_path)?;
+        make_executable(target_path)?;
+
+        info!("Rollback completed");
+        Ok(())
+    }
+
+    /// Main polling loop
+    async fn run(&self) -> Result<()> {
+        let mut poll_interval = interval(Duration::from_secs(self.config.poll_interval_secs));
+
+        loop {
+            poll_interval.tick().await;
+
+            match self.process_update().await {
+                Ok(true) => {
+                    info!("Update cycle completed successfully");
+                    // TODO: Log to systemd-journald via structured logging
+                }
+                Ok(false) => {
+                    info!("No action needed in this cycle");
+                }
+                Err(e) => {
+                    error!("Error during update cycle: {}", e);
+                    // Continue polling even on error
+                }
+            }
+        }
+    }
+
+    /// Process single update check cycle
+    async fn process_update(&self) -> Result<bool> {
+        let update_info = self.check_for_updates().await?;
+
+        if !update_info.available {
+            return Ok(false);
+        }
+
+        let target_path = PathBuf::from(&self.config.binary_path);
+
+        // Download binary
+        let binary_data = self.download_binary(&update_info.download_url).await?;
+
+        // Verify hash
+        Self::verify_hash(&binary_data, &update_info.sha256)?;
+
+        // Run Trivy scan on temp file
+        let temp_scan_path = PathBuf::from(format!("/tmp/patch-agent-scan-{}", uuid::Uuid::new_v4()));
+        fs::write(&temp_scan_path, &binary_data)?;
+        make_executable(&temp_scan_path)?;
+
+        if let Err(e) = self.run_trivy_scan(&temp_scan_path) {
+            fs::remove_file(&temp_scan_path)?;
+            return Err(e);
+        }
+        fs::remove_file(&temp_scan_path)?;
+
+        // Rotate backups
+        self.rotate_backups(&target_path)?;
+
+        // Deploy and test
+        self.deploy_and_test(&binary_data, &target_path)?;
+
+        // Restart service
+        if let Err(e) = self.restart_service() {
+            warn!("Failed to restart service, rolling back: {}", e);
+            self.rollback(&target_path)?;
+            self.report_status("update", &update_info.version, false, &format!("Service restart failed: {}", e)).await;
+            return Err(e);
+        }
+
+        // Health validation — confirm the service is actually healthy
+        if let Err(e) = self.health_check().await {
+            warn!("Health check failed after update, rolling back: {}", e);
+            self.rollback(&target_path)?;
+            self.restart_service().ok(); // try restarting with old version
+            self.report_status("update", &update_info.version, false, &format!("Health check failed: {}", e)).await;
+            return Err(e);
+        }
+
+        info!(
+            "Update completed successfully - New version: {}",
+            update_info.version
+        );
+
+        // Persist version state for the TUI dashboard
+        let mut state = VersionState::load();
+        state.previous_version = state.current_version.clone();
+        state.previous_binary_sha256 = state.current_binary_sha256.clone();
+        state.current_version = update_info.version.clone();
+        state.current_binary_sha256 = update_info.sha256.clone();
+        state.last_updated = chrono_now();
+        if let Err(e) = state.save() {
+            warn!("Failed to persist version state: {}", e);
+        }
+
+        // Report success back to SaaS
+        self.report_status("update", &update_info.version, true, "Update deployed and healthy").await;
+
+        Ok(true)
+    }
+}
+
+/// Make file executable
+fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+//  TUI — Two-button version dashboard
+// ---------------------------------------------------------------------------
+
+/// Persisted version state (written after every successful update)
+const VERSION_STATE_PATH: &str = "/var/lib/patch-agent/versions.toml";
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+struct VersionState {
+    current_version: String,
+    previous_version: String,
+    current_binary_sha256: String,
+    previous_binary_sha256: String,
+    last_updated: String,
+}
+
+impl VersionState {
+    fn load() -> Self {
+        fs::read_to_string(VERSION_STATE_PATH)
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_else(|| VersionState {
+                current_version: "unknown".into(),
+                previous_version: "none".into(),
+                current_binary_sha256: String::new(),
+                previous_binary_sha256: String::new(),
+                last_updated: String::new(),
+            })
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(parent) = Path::new(VERSION_STATE_PATH).parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(VERSION_STATE_PATH, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+/// Which button is currently selected
+#[derive(PartialEq, Clone, Copy)]
+enum SelectedButton {
+    Previous,
+    Current,
+}
+
+struct TuiApp {
+    versions: VersionState,
+    selected: SelectedButton,
+    status_msg: String,
+    config: Config,
+}
+
+impl TuiApp {
+    fn new(config: Config) -> Self {
+        let versions = VersionState::load();
+        TuiApp {
+            versions,
+            selected: SelectedButton::Current,
+            status_msg: String::new(),
+            config,
+        }
+    }
+
+    /// Perform rollback to previous version
+    fn rollback(&mut self) -> Result<()> {
+        let target = PathBuf::from(&self.config.binary_path);
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid binary path"))?;
+
+        let backup = parent.join(format!(
+            "{}.bak.1",
+            target.file_name().unwrap().to_string_lossy()
+        ));
+
+        if !backup.exists() {
+            self.status_msg = "✗ No backup (.bak.1) found — rollback impossible".into();
+            return Ok(());
+        }
+
+        fs::copy(&backup, &target)?;
+        make_executable(&target)?;
+
+        // Swap version labels
+        std::mem::swap(
+            &mut self.versions.current_version,
+            &mut self.versions.previous_version,
+        );
+        std::mem::swap(
+            &mut self.versions.current_binary_sha256,
+            &mut self.versions.previous_binary_sha256,
+        );
+        self.versions.last_updated = chrono_now();
+        let _ = self.versions.save();
+
+        // Try restarting the service
+        let svc = self.config.service_name.as_deref().unwrap_or("patch-agent");
+        let out = Command::new("systemctl")
+            .args(["restart", svc])
+            .output();
+
+        match out {
+            Ok(o) if o.status.success() => {
+                self.status_msg = format!(
+                    "✓ Rolled back to {} — service '{}' restarted",
+                    self.versions.current_version, svc
+                );
+            }
+            _ => {
+                self.status_msg = format!(
+                    "✓ Binary rolled back to {} — service restart failed (restart manually)",
+                    self.versions.current_version
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Simple timestamp without pulling in `chrono` crate
+fn chrono_now() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("epoch:{}", d.as_secs())
+}
+
+/// Render a single "button" block
+fn render_button(frame: &mut Frame, area: Rect, label: &str, version: &str, sha: &str, active: bool, highlight: bool) {
+    let border_style = if highlight {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let bg = if highlight { Color::DarkGray } else { Color::Reset };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(Span::styled(
+            format!(" {} ", label),
+            Style::default()
+                .fg(if active { Color::Green } else { Color::White })
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    let sha_display = if sha.len() > 16 {
+        format!("{}…", &sha[..16])
+    } else if sha.is_empty() {
+        "n/a".to_string()
+    } else {
+        sha.to_string()
+    };
+
+    let text = vec![
+        Line::from(Span::styled(
+            version,
+            Style::default()
+                .fg(if active { Color::Cyan } else { Color::White })
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("SHA256: {}", sha_display),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+        Line::from(if highlight && !active {
+            Span::styled("⏎ Enter → Rollback", Style::default().fg(Color::Yellow))
+        } else if highlight && active {
+            Span::styled("  (active)", Style::default().fg(Color::Green))
+        } else {
+            Span::raw("")
+        }),
+    ];
+
+    let para = Paragraph::new(text)
+        .block(block)
+        .alignment(Alignment::Center)
+        .style(Style::default().bg(bg));
+
+    frame.render_widget(para, area);
+}
+
+/// Draw the full TUI frame
+fn draw_ui(frame: &mut Frame, app: &TuiApp) {
+    let size = frame.area();
+
+    // Clear background
+    frame.render_widget(Clear, size);
+
+    // Main vertical layout: title, buttons area, status bar
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),  // title
+            Constraint::Length(2),  // spacing
+            Constraint::Min(10),   // buttons
+            Constraint::Length(1),  // spacing
+            Constraint::Length(3),  // status bar
+            Constraint::Length(2),  // help
+        ])
+        .split(size);
+
+    // ── Title ──
+    let title = Paragraph::new(Line::from(vec![
+        Span::styled("  Patch Agent  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled("— Version Manager", Style::default().fg(Color::DarkGray)),
+    ]))
+    .alignment(Alignment::Center)
+    .block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    frame.render_widget(title, outer[0]);
+
+    // ── Two buttons side-by-side ──
+    let btn_area = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(5),   // left margin
+            Constraint::Percentage(42),  // previous button
+            Constraint::Percentage(6),   // gap
+            Constraint::Percentage(42),  // current button
+            Constraint::Percentage(5),   // right margin
+        ])
+        .split(outer[2]);
+
+    // Previous version button
+    render_button(
+        frame,
+        btn_area[1],
+        "◀ PREVIOUS VERSION",
+        &app.versions.previous_version,
+        &app.versions.previous_binary_sha256,
+        false,
+        app.selected == SelectedButton::Previous,
+    );
+
+    // Current version button
+    render_button(
+        frame,
+        btn_area[3],
+        "CURRENT VERSION ▶",
+        &app.versions.current_version,
+        &app.versions.current_binary_sha256,
+        true,
+        app.selected == SelectedButton::Current,
+    );
+
+    // ── Status bar ──
+    let status_style = if app.status_msg.starts_with('✓') {
+        Style::default().fg(Color::Green)
+    } else if app.status_msg.starts_with('✗') {
+        Style::default().fg(Color::Red)
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
+
+    let status = Paragraph::new(Span::styled(&app.status_msg, status_style))
+        .alignment(Alignment::Center)
+        .block(Block::default().borders(Borders::TOP).border_style(Style::default().fg(Color::DarkGray)));
+    frame.render_widget(status, outer[4]);
+
+    // ── Help line ──
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled(" ←/→ ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("switch  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" Enter ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("rollback  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" q/Esc ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("quit", Style::default().fg(Color::DarkGray)),
+    ]))
+    .alignment(Alignment::Center);
+    frame.render_widget(help, outer[5]);
+}
+
+/// Run the interactive TUI
+fn run_tui(config: Config) -> Result<()> {
+    // Terminal setup
+    enable_raw_mode()?;
+    std::io::stdout().execute(EnterAlternateScreen)?;
+    let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = TuiApp::new(config);
+
+    loop {
+        terminal.draw(|f| draw_ui(f, &app))?;
+
+        if event::poll(Duration::from_millis(100))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Left => app.selected = SelectedButton::Previous,
+                    KeyCode::Right => app.selected = SelectedButton::Current,
+                    KeyCode::Tab => {
+                        app.selected = match app.selected {
+                            SelectedButton::Previous => SelectedButton::Current,
+                            SelectedButton::Current => SelectedButton::Previous,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if app.selected == SelectedButton::Previous {
+                            if let Err(e) = app.rollback() {
+                                app.status_msg = format!("✗ Rollback failed: {}", e);
+                            }
+                        } else {
+                            app.status_msg = "  Already on current version".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Terminal teardown
+    disable_raw_mode()?;
+    std::io::stdout().execute(LeaveAlternateScreen)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    // --tui flag: launch interactive dashboard instead of daemon mode
+    if args.iter().any(|a| a == "--tui") {
+        let config = PatchAgent::load_config()?;
+        return run_tui(config);
+    }
+
+    // Normal daemon mode
+    env_logger::init();
+    log::set_max_level(log::LevelFilter::Info);
+
+    info!("Patch agent starting up");
+
+    let config = PatchAgent::load_config().map_err(|e| {
+        error!("Failed to load configuration: {}", e);
+        e
+    })?;
+
+    let agent = PatchAgent::new(config);
+
+    info!("Patch agent initialized, entering polling loop");
+    agent.run().await?;
+
+    Ok(())
+}
+
+// UUID generation for temp files
+mod uuid {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub struct Uuid([u8; 16]);
+
+    impl Uuid {
+        pub fn new_v4() -> Self {
+            let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+
+            let mut bytes = [0u8; 16];
+            bytes[0..8].copy_from_slice(&timestamp.to_le_bytes()[0..8]);
+            bytes[8..16].copy_from_slice(&counter.to_le_bytes());
+            Uuid(bytes)
+        }
+    }
+
+    impl std::fmt::Display for Uuid {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(
+                f,
+                "{:x}{:x}{:x}{:x}-{:x}{:x}-{:x}{:x}-{:x}{:x}-{:x}{:x}{:x}{:x}{:x}{:x}",
+                self.0[0],
+                self.0[1],
+                self.0[2],
+                self.0[3],
+                self.0[4],
+                self.0[5],
+                self.0[6],
+                self.0[7],
+                self.0[8],
+                self.0[9],
+                self.0[10],
+                self.0[11],
+                self.0[12],
+                self.0[13],
+                self.0[14],
+                self.0[15]
+            )
+        }
+    }
+}

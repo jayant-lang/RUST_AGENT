@@ -1,0 +1,149 @@
+[
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "06:00:18",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1775282418"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "06:00:27",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1775282427"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "06:00:35",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1775282435"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "06:01:04",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1775282464"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "06:02:18",
+    "package": "aircrack-ng",
+    "previous_version": "1:1.7+git20230807.4bf83f1a-2",
+    "stored_at": "1775282538"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "06:02:38",
+    "package": "aircrack-ng",
+    "previous_version": "1:1.7+git20230807.4bf83f1a-2",
+    "stored_at": "1775282558"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "19:23:52",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776540232"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "19:23:59",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776540239"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "19:24:04",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776540244"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "19:26:36",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776540396"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "19:27:01",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776540421"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "19:58:09",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776542289"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:02:21",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776542541"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:05:40",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776542740"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:10:33",
+    "package": "7zip",
+    "previous_version": "24.09+dfsg-8",
+    "stored_at": "1776543033"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:12:45",
+    "package": "acl",
+    "previous_version": "2.3.2-2+b1",
+    "stored_at": "1776543165"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:14:00",
+    "package": "7zip",
+    "previous_version": "26.00+dfsg1-2",
+    "stored_at": "1776543240"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:14:33",
+    "package": "acl",
+    "previous_version": "2.3.2-3",
+    "stored_at": "1776543273"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:15:53",
+    "package": "adduser",
+    "previous_version": "3.152",
+    "stored_at": "1776543353"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:30:18",
+    "package": "amass",
+    "previous_version": "4.2.0-0kali1",
+    "stored_at": "1776544218"
+  },
+  {
+    "backup_strategy": "metadata-only",
+    "captured_at": "20:33:53",
+    "package": "apache2",
+    "previous_version": "2.4.63-1",
+    "stored_at": "1776544433"
+  }
+]

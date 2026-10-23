@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Patch Agent Dashboard</title>
+  <style>
+    :root {
+      --bg: #f4f1eb;
+      --panel: #fffdf9;
+      --ink: #17252f;
+      --muted: #5d6b73;
+      --accent: #d35400;
+      --ok: #0f8f5f;
+      --warn: #b45f06;
+      --border: #e4dbcf;
+    }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      color: var(--ink);
+      background: radial-gradient(circle at 20% 10%, #fff5e8 0%, var(--bg) 42%, #ece6de 100%);
+    }
+    .wrap {
+      max-width: 1100px;
+      margin: 24px auto;
+      padding: 0 16px 24px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 14px;
+      box-shadow: 0 8px 24px rgba(23, 37, 47, 0.06);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 26px;
+      letter-spacing: 0.3px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input, button, select {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    input, select {
+      min-width: 220px;
+      background: #fff;
+      color: var(--ink);
+    }
+    button {
+      background: var(--accent);
+      color: white;
+      border: none;
+      cursor: pointer;
+    }
+    button.alt {
+      background: #1f6a8f;
+    }
+    button:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .tag-ok { color: var(--ok); font-weight: 600; }
+    .tag-warn { color: var(--warn); font-weight: 600; }
+    .muted { color: var(--muted); }
+    pre {
+      background: #121820;
+      color: #d6e2f0;
+      border-radius: 10px;
+      padding: 10px;
+      overflow: auto;
+      max-height: 260px;
+    }
+    @media (max-width: 760px) {
+      .row { flex-direction: column; align-items: stretch; }
+      input, select { min-width: 0; width: 100%; }
+      button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Patch Agent Dashboard</h1>
+      <p class="muted">Control the agent from here with one-click actions.</p>
+      <div class="row">
+        <input id="agentUrl" value="http://127.0.0.1:9090" placeholder="Agent URL" />
+        <input id="backendUrl" value="http://127.0.0.1:8080" placeholder="Backend URL" />
+        <button id="saveCfg" class="alt">Save Backend URL</button>
+        <button id="scanBtn">Scan Packages</button>
+        <button id="loadBtn" class="alt">Refresh List</button>
+      </div>
+      <p id="status" class="muted"></p>
+    </div>
+
+    <div class="card">
+      <h2>Package Controls</h2>
+      <div class="row">
+        <select id="selectedPackage"></select>
+        <select id="versionSelect"></select>
+        <button id="loadVersions" class="alt">Load Versions</button>
+        <button id="upgradeLatest">Upgrade One Click</button>
+        <button id="applySelected" class="alt">Apply Selected Version</button>
+      </div>
+      <p class="muted">Select package, load versions, then one-click upgrade or apply a specific version (upgrade/downgrade).</p>
+    </div>
+
+    <div class="card">
+      <h2>Packages</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Installed</th>
+            <th>Candidate</th>
+            <th>Status</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="packagesBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Backups Metadata</h2>
+      <button id="loadBackups" class="alt">Load Backups</button>
+      <pre id="backupsOut">[]</pre>
+    </div>
+
+    <div class="card">
+      <h2>Logs</h2>
+      <button id="logsBtn" class="alt">Load Logs</button>
+      <pre id="logsOut">[]</pre>
+    </div>
+  </div>
+
+  <script>
+    const byId = (id) => document.getElementById(id);
+    const statusEl = byId("status");
+    let packagesCache = [];
+
+    function setStatus(msg, isError) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "#b00020" : "#5d6b73";
+    }
+
+    function agentUrl() {
+      return byId("agentUrl").value.trim().replace(/\/$/, "");
+    }
+
+    function backendUrl() {
+      return byId("backendUrl").value.trim().replace(/\/$/, "");
+    }
+
+    async function saveConfig() {
+      setStatus("Saving backend URL into agent...", false);
+      const res = await fetch(agentUrl() + "/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backend_url: backendUrl() })
+      });
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "save failed");
+      setStatus("Backend URL configured.", false);
+    }
+
+    async function scanPackages() {
+      setStatus("Running package scan...", false);
+      const res = await fetch(agentUrl() + "/scan", { method: "POST" });
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "scan failed");
+      setStatus("Scan complete: " + data.packages_scanned + " packages", false);
+      await loadPackages();
+      await loadVersionsForSelected();
+    }
+
+    async function refreshInventory() {
+      const scanRes = await fetch(agentUrl() + "/scan", { method: "POST" });
+      const scanData = await scanRes.json();
+      if (scanData.status !== "ok") throw new Error(scanData.message || "scan failed");
+      await loadPackages();
+      await loadVersionsForSelected();
+      setStatus("Inventory refreshed: " + scanData.packages_scanned + " packages", false);
+    }
+
+    async function loadPackages() {
+      const res = await fetch(agentUrl() + "/packages");
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "load packages failed");
+      packagesCache = Array.isArray(data.packages) ? data.packages : [];
+
+      const packageSelect = byId("selectedPackage");
+      const prev = packageSelect.value;
+      packageSelect.innerHTML = "";
+      for (const p of packagesCache) {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name + " (" + p.version + ")";
+        packageSelect.appendChild(opt);
+      }
+      if (prev && packagesCache.some((p) => p.name === prev)) {
+        packageSelect.value = prev;
+      }
+
+      const body = byId("packagesBody");
+      body.innerHTML = "";
+      for (const p of packagesCache) {
+        const tr = document.createElement("tr");
+        const statusClass = p.update_available ? "tag-warn" : "tag-ok";
+        tr.innerHTML =
+          "<td>" + p.name + "</td>" +
+          "<td>" + p.version + "</td>" +
+          "<td>" + (p.candidate_version || "-") + "</td>" +
+          "<td class='" + statusClass + "'>" + p.status + "</td>" +
+          "<td><button data-pkg='" + p.name + "'>Select</button></td>";
+        body.appendChild(tr);
+      }
+
+      for (const btn of body.querySelectorAll("button[data-pkg]")) {
+        btn.addEventListener("click", async (e) => {
+          const pkg = e.target.getAttribute("data-pkg");
+          if (!pkg) return;
+          byId("selectedPackage").value = pkg;
+          await loadVersionsForSelected();
+          setStatus("Selected package: " + pkg, false);
+        });
+      }
+    }
+
+    async function loadVersionsForSelected() {
+      const pkg = byId("selectedPackage").value;
+      if (!pkg) {
+        byId("versionSelect").innerHTML = "";
+        return;
+      }
+
+      const res = await fetch(agentUrl() + "/package/versions?name=" + encodeURIComponent(pkg));
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "failed to load versions");
+
+      const versions = Array.isArray(data.versions) ? data.versions : [];
+      const select = byId("versionSelect");
+      select.innerHTML = "";
+
+      for (const v of versions) {
+        const opt = document.createElement("option");
+        opt.value = v;
+        const installedTag = data.installed_version === v ? " (installed)" : "";
+        opt.textContent = v + installedTag;
+        select.appendChild(opt);
+      }
+
+      setStatus("Loaded " + versions.length + " versions for " + pkg, false);
+    }
+
+    async function upgradeSelectedPackage() {
+      const pkg = byId("selectedPackage").value;
+      if (!pkg) {
+        setStatus("Select a package first.", true);
+        return;
+      }
+
+      setStatus("Pushing one-click upgrade for " + pkg + " ...", false);
+      const res = await fetch(agentUrl() + "/packages/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: pkg })
+      });
+      const data = await res.json();
+      byId("logsOut").textContent = JSON.stringify(data, null, 2);
+      setStatus("Upgrade command pushed for " + pkg, false);
+      await loadPackages();
+      await loadVersionsForSelected();
+    }
+
+    async function applySelectedVersion() {
+      const pkg = byId("selectedPackage").value;
+      const version = byId("versionSelect").value;
+      if (!pkg || !version) {
+        setStatus("Select package and version first.", true);
+        return;
+      }
+
+      const current = packagesCache.find((p) => p.name === pkg);
+      const action = current && current.version === version ? "reinstall" : "change-version";
+
+      setStatus("Pushing " + action + " for " + pkg + " -> " + version + " ...", false);
+      const res = await fetch(agentUrl() + "/packages/change-version", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: pkg, version, action })
+      });
+      const data = await res.json();
+      byId("logsOut").textContent = JSON.stringify(data, null, 2);
+      setStatus("Version command pushed for " + pkg, false);
+      await loadPackages();
+      await loadVersionsForSelected();
+    }
+
+    async function loadBackups() {
+      const res = await fetch(backendUrl() + "/api/backups");
+      const data = await res.json();
+      byId("backupsOut").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function loadLogs() {
+      const res = await fetch(agentUrl() + "/logs");
+      const data = await res.json();
+      byId("logsOut").textContent = JSON.stringify(data, null, 2);
+    }
+
+    byId("saveCfg").addEventListener("click", () => saveConfig().catch((e) => setStatus(e.message, true)));
+    byId("scanBtn").addEventListener("click", () => scanPackages().catch((e) => setStatus(e.message, true)));
+    byId("loadBtn").addEventListener("click", () => refreshInventory().catch((e) => setStatus(e.message, true)));
+    byId("loadVersions").addEventListener("click", () => loadVersionsForSelected().catch((e) => setStatus(e.message, true)));
+    byId("upgradeLatest").addEventListener("click", () => upgradeSelectedPackage().catch((e) => setStatus(e.message, true)));
+    byId("applySelected").addEventListener("click", () => applySelectedVersion().catch((e) => setStatus(e.message, true)));
+    byId("selectedPackage").addEventListener("change", () => loadVersionsForSelected().catch((e) => setStatus(e.message, true)));
+    byId("loadBackups").addEventListener("click", () => loadBackups().catch((e) => setStatus(e.message, true)));
+    byId("logsBtn").addEventListener("click", () => loadLogs().catch((e) => setStatus(e.message, true)));
+
+    refreshInventory()
+      .catch(() => setStatus("Start agent and run scan.", false));
+  </script>
+</body>
+</html>
